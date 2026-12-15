@@ -1,0 +1,7 @@
+/build/
+/dist/
+__pycache__/
+*.py[cod]
+/nb-n2-*
+.venv/
+.ruff_cache/
