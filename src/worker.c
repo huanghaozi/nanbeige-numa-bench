@@ -5,7 +5,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
-#include <stdatomic.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +18,8 @@
 #ifdef __aarch64__
 #include <asm/hwcap.h>
 #endif
-#define LIMIT 128
+#define LIMIT 2
+#define BUFFER_LIMIT (8u * 1024u * 1024u)
 #define NEED(ok)                                                                                             \
     do {                                                                                                     \
         if (!(ok)) {                                                                                         \
@@ -109,30 +110,21 @@ static void pin(int c) {
     CPU_ZERO(&a);
     NEED(!sched_getaffinity(0, sizeof a, &a) && CPU_EQUAL(&a, &s));
 }
+// No application-level spin loops. Yield the idle pipeline stage to the OS.
 typedef struct {
-    _Alignas(128) atomic_uint done;
-    _Alignas(128) atomic_uint gen;
+    pthread_barrier_t barrier;
     int n;
 } Gate;
-static inline void relax_cpu(unsigned k) {
-    if ((k & 4095) == 4095)
-        sched_yield();
-#if defined(__aarch64__)
-    __asm__ volatile("yield");
-#elif defined(__x86_64__)
-    __asm__ volatile("pause");
-#endif
+static void init_gate(Gate *g, int n) {
+    g->n = n;
+    if (n > 1)
+        NEED(pthread_barrier_init(&g->barrier, NULL, n) == 0);
 }
 static inline void waitall(Gate *g) {
     if (g->n == 1)
         return;
-    unsigned epoch = atomic_load_explicit(&g->gen, memory_order_acquire);
-    if (atomic_fetch_add_explicit(&g->done, 1, memory_order_acq_rel) == (unsigned)g->n - 1) {
-        atomic_store_explicit(&g->done, 0, memory_order_relaxed);
-        atomic_store_explicit(&g->gen, epoch + 1, memory_order_release);
-    } else
-        for (unsigned k = 0; atomic_load_explicit(&g->gen, memory_order_acquire) == epoch; k++)
-            relax_cpu(k);
+    int r = pthread_barrier_wait(&g->barrier);
+    NEED(!r || r == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 typedef struct {
     void *addr;
@@ -141,11 +133,13 @@ typedef struct {
 } Region;
 static Region reg[32];
 static int nreg, cpus[LIMIT], home[2], nt, groups, parts, B, D, H, repeat, budget;
-static size_t pagesz, bytes;
+static size_t pagesz, bytes, allocated;
 static int striped, stages, simult;
 static Gate world, local[2];
 static void *region(size_t len, int h, int record) {
     len = (len + pagesz - 1) / pagesz * pagesz;
+    NEED(len > 0 && len <= BUFFER_LIMIT - allocated);
+    allocated += len;
     char *p = mmap(NULL, len + pagesz * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     NEED(p != MAP_FAILED);
     p += pagesz;
@@ -211,10 +205,6 @@ static int8_t *in[2], *hidden[2], *keys[2], *query[2];
 static uint8_t *mem[2];
 static uint64_t *chain;
 typedef struct {
-    _Alignas(128) atomic_uint flag;
-} Signal;
-static Signal *sig[2];
-typedef struct {
     _Alignas(128) volatile uint64_t value;
 } Sink;
 static Sink sink[LIMIT];
@@ -224,37 +214,6 @@ static void fill(uint8_t *p, size_t start, size_t n, unsigned seed) {
         memcpy(p + i * 4, &x, 4);
     }
 }
-static FILE *gguf;
-static long long offsets[6];
-static int weight_index;
-static void decode_gguf(Weight *a, int n, int m) {
-    size_t pitch = n / 32 * 18;
-    uint8_t *src = malloc(8 * pitch);
-    NEED(src);
-    NEED(!fseeko(gguf, offsets[weight_index++], SEEK_SET));
-    for (int row = 0; row < m; row += 8) {
-        NEED(fread(src, pitch, 8, gguf) == 8);
-        int group = row / (m / parts);
-        for (int col = 0; col < n / 256; col++) {
-            size_t tile = row % (m / parts) / 8 * (n / 256) + col;
-            for (int y = 0; y < 8; y++) {
-                uint8_t *p = src + pitch * y + col * 144;
-                memcpy(a->sc[group] + 8 * tile + y, p, 2);
-                NEED(isfinite((float)a->sc[group][8 * tile + y]));
-                for (int k = 0; k < 8; k++) {
-                    NEED(!memcmp(p, p + 18 * k, 2));
-                    for (int h = 0; h < 2; h++) {
-                        uint64_t x;
-                        memcpy(&x, p + k * 18 + 2 + h * 8, 8);
-                        x ^= 0x8888888888888888ULL;
-                        memcpy(a->w[group] + 1024 * tile + 64 * (k * 2 + h) + y * 8, &x, 8);
-                    }
-                }
-            }
-        }
-    }
-    free(src);
-}
 static void weights(Weight *a, int n, int m, int stage, unsigned seed) {
     a->vec = n;
     a->rows = m;
@@ -263,15 +222,11 @@ static void weights(Weight *a, int n, int m, int stage, unsigned seed) {
         int8_t *p = region(count * 1040, stages ? stage : g, 1);
         a->w[g] = p;
         a->sc[g] = (_Float16 *)(p + count * 1024);
-        if (!gguf)
-            fill((uint8_t *)p, g * count * 1024, count * 1024, seed);
-        if (!gguf)
-            for (size_t j = 0; j < count * 8; j++)
-                a->sc[g][j] = (_Float16)(.001f * (1 + (hash32(g * count * 8 + j + seed) & 7)));
+        fill((uint8_t *)p, g * count * 1024, count * 1024, seed);
+        for (size_t j = 0; j < count * 8; j++)
+            a->sc[g][j] = (_Float16)(.001f * (1 + (hash32(g * count * 8 + j + seed) & 7)));
         bytes += count * 1040;
     }
-    if (gguf)
-        decode_gguf(a, n, m);
 }
 static void setup(void) {
     switch (op) {
@@ -312,8 +267,6 @@ static void setup(void) {
     }
     case PING:
         for (int g = 0; g < 2; g++) {
-            sig[g] = region(pagesz, g, 1);
-            atomic_init(&sig[g]->flag, 0);
             if (D) {
                 mem[g] = region(D, g, 1);
                 fill(mem[g], 0, D, 333 + g);
@@ -399,30 +352,22 @@ static uint64_t sumline(const uint64_t *v, size_t n) {
         a += v[i];
     return a + b + c + d;
 }
+// Two blocking handoffs. This deliberately includes the scheduler wake-up cost.
 static void roundtrip(int rank, int num) {
     uint8_t *dst = mem[rank], *src = mem[1 - rank];
     unsigned v = 0;
     for (int k = 0; k < num; k++) {
-        if (rank == 0) {
-            if (D)
-                dst[0] = (uint8_t)k;
-            atomic_store_explicit(&sig[0]->flag, 1, memory_order_release);
-            for (unsigned j = 0; atomic_load_explicit(&sig[1]->flag, memory_order_acquire) != 1; j++)
-                relax_cpu(j);
-            if (D) {
-                memcpy(dst, src, D);
-                v += dst[k % D];
-            }
-            atomic_store_explicit(&sig[1]->flag, 0, memory_order_release);
-        } else {
-            for (unsigned j = 0; atomic_load_explicit(&sig[0]->flag, memory_order_acquire) != 1; j++)
-                relax_cpu(j);
-            if (D) {
-                memcpy(dst, src, D);
-                v += dst[k % D];
-            }
-            atomic_store_explicit(&sig[0]->flag, 0, memory_order_release);
-            atomic_store_explicit(&sig[1]->flag, 1, memory_order_release);
+        if (!rank && D)
+            dst[0] = (uint8_t)k;
+        waitall(&world);
+        if (rank && D) {
+            memcpy(dst, src, D);
+            v += dst[k % D];
+        }
+        waitall(&world);
+        if (!rank && D) {
+            memcpy(dst, src, D);
+            v += dst[k % D];
         }
     }
     sink[rank].value = v;
@@ -539,7 +484,7 @@ static void *worker(void *ptr) {
             if (mult > 32)
                 mult = 32;
             int64_t k = count * mult;
-            count = (int)(k > 1000000 ? 1000000 : k);
+            count = (int)(k > 4096 ? 4096 : k);
         }
         waitall(&world);
         int runs = count;
@@ -549,7 +494,7 @@ static void *worker(void *ptr) {
         if (!id) {
             uint64_t dt = ns() - t;
             cmd = dt > 1000000000 ? 1000000000 : (int)dt;
-            ready = dt >= (uint64_t)budget * 500 || runs == 1000000;
+            ready = dt >= (uint64_t)budget * 500 || runs == 4096;
         }
         waitall(&world);
         if (ready)
@@ -576,6 +521,18 @@ static int number(const char *s, int lo, int hi) {
     return (int)v;
 }
 int main(int argc, char **argv) {
+    // Independent guardrails also apply when called without the Python runner.
+    struct rlimit core = {0, 0};
+    NEED(!setrlimit(RLIMIT_CORE, &core));
+    struct rlimit cpu;
+    NEED(!getrlimit(RLIMIT_CPU, &cpu));
+    if (cpu.rlim_cur > 1)
+        cpu.rlim_cur = 1;
+    if (cpu.rlim_max > 1)
+        cpu.rlim_max = 1;
+    NEED(!setrlimit(RLIMIT_CPU, &cpu));
+    signal(SIGALRM, SIG_DFL);
+    alarm(2);
     NEED(argc >= 2);
     discover();
     if (!strcmp(argv[1], "info")) {
@@ -592,7 +549,7 @@ int main(int argc, char **argv) {
     NEED(impl.tile);
     if (!strcmp(argv[1], "check"))
         return check();
-    NEED(argc == 12 || argc == 14 || argc == 19);
+    NEED(argc == 12);
     for (op = MAT; op <= FFN; op++)
         if (!strcmp(argv[1], names[op]))
             break;
@@ -615,43 +572,32 @@ int main(int argc, char **argv) {
     stages = mode >= 3;
     simult = mode == 4;
     parts = stages ? 1 : groups;
-    repeat = number(argv[10], 1, 99);
-    budget = number(argv[11], 1, 1000000);
+    repeat = number(argv[10], 1, 3);
+    budget = number(argv[11], 1, 1000);
     NEED(nt >= groups && nt % groups == 0);
     NEED(!stages || op == FFN);
     if (op == MAT || op == FFN) {
         NEED(D >= 256 && D % 256 == 0 && D <= 16384 && H >= 16 && H % 16 == 0);
-        NEED((int64_t)D * H <= 600000000);
+        NEED((int64_t)D * H <= (op == FFN ? 1572864 : 4194304));
         NEED(B == 2 || B == 4 || B == 8 || (B == 1 && impl.key));
     }
     if (op == FFN)
         NEED(H % 256 == 0 && H <= 16384);
     if (op == KQ)
-        NEED(impl.key && D > 0 && D <= 32768);
+        NEED(impl.key && D > 0 && D <= 512);
     if (op == RMS)
-        NEED(impl.norm && D > 0 && D % 4 == 0);
+        NEED(impl.norm && D > 0 && D <= 4096 && D % 4 == 0);
     if (op == PING)
-        NEED(nt == 2 && groups == 2 && D % 4 == 0);
+        NEED(nt == 2 && groups == 2 && D <= 98304 && D % 4 == 0);
     if (op == READ || op == CHASE)
-        NEED(D > 0 && D <= 4096);
+        NEED(D > 0 && D <= 8);
     if (op == CHASE)
         NEED(nt == 1);
     pagesz = sysconf(_SC_PAGESIZE);
-    world.n = nt;
-    local[0].n = local[1].n = nt / groups;
-    if (argc != 12) {
-        NEED((op == MAT && argc == 14) || (op == FFN && argc == 19));
-        gguf = fopen(argv[12], "rb");
-        NEED(gguf);
-        for (int j = 13; j < argc; j++) {
-            char *e;
-            offsets[j - 13] = strtoll(argv[j], &e, 10);
-            NEED(*argv[j] && !*e && offsets[j - 13] > 0);
-        }
-    }
+    init_gate(&world, nt);
+    init_gate(&local[0], nt / groups);
+    init_gate(&local[1], nt / groups);
     setup();
-    if (gguf)
-        fclose(gguf);
     if (op == FFN)
         for (int s = 0; s < 2; s++)
             for (int z = 0; z < 2; z++) {
@@ -671,6 +617,8 @@ int main(int argc, char **argv) {
     printf("],\"loops\":%d,\"hash\":\"%016" PRIx64 "\",\"rss_kib\":%ld,\"end\":", count, validation,
            ru.ru_maxrss);
     placement();
-    printf("}\n");
+    printf(",\"mapped\":%zu,\"cpu_us\":%llu}\n", allocated,
+           (unsigned long long)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 + ru.ru_utime.tv_usec +
+               ru.ru_stime.tv_usec);
     return 0;
 }

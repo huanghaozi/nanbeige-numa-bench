@@ -9,14 +9,14 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 dest = root / "dist"
 dest.mkdir(exist_ok=True)
-name = "nanbeige-numa-v1.0.0-linux-aarch64"
+name = "nanbeige-numa-v1.1.0-linux-aarch64"
 files = [
     "README.md",
     "run.sh",
     "show.sh",
     "build.sh",
     "suite.py",
-    "weights.py",
+    "nb_check.py",
     "report.py",
     "build_static.py",
     "release.py",

@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import os
 import platform
 import random
 import resource
+import signal
 import statistics
 import subprocess
 import sys
@@ -17,19 +19,17 @@ import tarfile
 import time
 from pathlib import Path
 
-import weights
+from nb_check import MIB, display, levels, read, snapshot, stop_reason
 from report import render
 
 HERE = Path(__file__).resolve().parent
 PROBE = HERE / "build/probe"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
-def read(p):
-    try:
-        return Path(p).read_text().strip()
-    except OSError:
-        return ""
+WALL_SECONDS = 20
+CPU_SECONDS = 1.5
+PAUSE = 0.15
 
 
 def ids(s):
@@ -61,60 +61,6 @@ def discover():
     if not nodes:
         nodes[-1] = sorted(allowed)
     return nodes
-
-
-def usage():
-    line = read("/proc/stat").splitlines()[0].split()[1:9]
-    nums = list(map(int, line))
-    return [sum(nums), nums[3], nums[7] if len(nums) > 7 else 0]
-
-
-def monitor():
-    return dict(
-        cpu=usage(),
-        load1=read("/proc/loadavg").split()[0],
-        cgroup=dict(
-            line.split() for line in read("/sys/fs/cgroup/cpu.stat").splitlines() if len(line.split()) == 2
-        ),
-    )
-
-
-def envdata():
-    mem = next(
-        (
-            int(s.split()[1]) // 1024
-            for s in read("/proc/meminfo").splitlines()
-            if s.startswith("MemAvailable:")
-        ),
-        None,
-    )
-    caps = [mem] if mem else []
-    for name, used in [
-        ("memory.max", "memory.current"),
-        ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes"),
-    ]:
-        cap = read("/sys/fs/cgroup/" + name)
-        use = read("/sys/fs/cgroup/" + used)
-        if cap.isdigit() and use.isdigit():
-            caps.append(max(0, int(cap) - int(use)) // 1048576)
-    return dict(
-        kernel=platform.release().split("-")[0],
-        arch=platform.machine(),
-        avail_mib=min(caps) if caps else None,
-        quota=read("/sys/fs/cgroup/cpu.max") or "unknown",
-        numa_balancing=read("/proc/sys/kernel/numa_balancing") or "?",
-        page_size=os.sysconf("SC_PAGE_SIZE"),
-        allowed=sorted(os.sched_getaffinity(0)),
-        nodes=discover(),
-    )
-
-
-def run(args, timeout=100):
-    cmd = [str(PROBE)] + list(map(str, args))
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout, text=True)
-    if r.returncode:
-        raise RuntimeError("rc=" + str(r.returncode) + " " + r.stderr[-160:].strip())
-    return json.loads(r.stdout)
 
 
 def save(p, obj):
@@ -150,7 +96,7 @@ def topology(env, args):
     names = list(sorted(nodes))[:2] if not args.nodes else [int(i) for i in args.nodes.split(",")]
     if not 1 <= len(names) <= 2 or len(names) != len(set(names)) or set(names) - nodes.keys():
         raise SystemExit("Select one or two distinct, available NUMA node IDs via --nodes 0,1")
-    n = min([min(args.threads, 64)] + [len(nodes[k]) for k in names])
+    n = min([min(args.threads, 2)] + [len(nodes[k]) for k in names])
     if n > 1:
         n -= n % 2
     if not n:
@@ -167,137 +113,53 @@ def topology(env, args):
 
 
 def plan(env, phase):
-    smoke = env["preset"] == "smoke"
-    deep = env["preset"] == "deep"
     a, *rest = env["cpus"]
-    dual = bool(rest)
-    z = rest[0] if dual else a
-    n = len(a)
     u = a[0]
-    v = z[0]
     aa = [u, u]
-    bb = [v, v]
-    ab = [u, v]
-    both = a + z
-    mix = a[: n // 2] + z[: n // 2]
     q = []
-    methods = env["passed"]
-    dot = [x for x in methods if x in ("neon", "s128", "sve2", "ref")]
-    mm = [x for x in methods if x in ("i8mm", "svmm")]
-
-    def impl(b):
-        return dot + (mm if b > 1 else [])
 
     def add(*args):
         add_case(q, *args)
 
-    def layouts(full=True):
-        yield "A", a, aa, 0
-        if not dual:
-            return
-        yield "B", z, bb, 0
-        yield "A@B", a, bb, 0
-        yield "B@A", z, aa, 0
-        if n >= 2:
-            yield "equal", mix, ab, 1
-            yield "all-A", mix, aa, 1
-            yield "stripe", mix, ab, 2
-        if full:
-            yield "double", both, ab, 1
+    local = [("A", [u], aa)]
+    teams = [("AA", a, aa, 0)] if len(a) == 2 else []
+    if rest:
+        v = rest[0][0]
+        bb = [v, v]
+        local += [("A@B", [u], bb), ("B", [v], bb), ("B@A", [v], aa)]
+        if teams:
+            teams.append(("AB", [u, v], [u, v], 1))
 
+    dot = [x for x in env["passed"] if x in ("ref", "neon", "sve2", "s128")]
+    mm = [x for x in env["passed"] if x in ("i8mm", "svmm")]
+    if env["preset"] == "smoke":
+        if phase == "operators":
+            for b in (1, 8):
+                add("matrix", "mat", "tiny", dot[0], b, 256, 128, [u], aa)
+        return q
     if phase == "fabric":
-        mem = 2 if smoke else env["read_mib"]
-        for label, cs, homes, mode in layouts():
-            add("memory", "read", label, "ref", 1, mem, 0, cs, homes, mode)
-            if not mode:
-                add("memory", "chase", label, "ref", 1, 1 if smoke else min(mem, 128), 0, cs[:1], homes)
-                if n > 1:
-                    add("memory", "read", label + "-1", "ref", 1, mem, 0, cs[:1], homes)
-        if dual:
-            for label, cs, homes in [
-                ("AA", a[:2], aa),
-                ("BB", z[:2], bb),
-                ("AB", [u, v], ab),
-                ("BA", [v, u], [v, u]),
-            ]:
-                if len(cs) != 2:
-                    continue
-                for size in [0, 12288] if smoke else [0, 64, 12288, 98304, 344064, 1048576]:
-                    add("transfer", "ping", label, "ref", 1, size, 0, cs, homes, 1)
-        elif n > 1:
-            for size in [0, 12288, 98304]:
-                add("transfer", "ping", "AA", "ref", 1, size, 0, a[:2], aa, 1)
-        for label, cs, homes, _ in layouts():
-            if label in ("A", "B", "equal", "double"):
-                add("sync", "barrier", label, "ref", 1, 0, 0, cs, homes, 0)
+        for tag, cs, home in local:
+            add("memory", "read", tag, "ref", 1, 4, 0, cs, home)
+            add("memory", "chase", tag, "ref", 1, 1, 0, cs, home)
+        for tag, cs, home, _ in teams:
+            add("sync", "barrier", tag, "ref", 1, 0, 0, cs, home)
+            for d in (0, 12288, 98304):
+                add("transfer", "ping", tag, "ref", 1, d, 0, cs, home, 1)
     if phase == "operators":
-        shapes = (
-            [("Q", 256, 128), ("UP", 256, 256)]
-            if smoke
-            else [
-                ("KV", 3072, 1024),
-                ("Q", 3072, 6144),
-                ("O", 6144, 3072),
-                ("UP", 3072, 10752),
-                ("DOWN", 10752, 3072),
-            ]
-        )
-        if deep:
-            shapes.extend([("HEAD", 3072, 166144), ("DRAFT", 3072, 768)])
-        for name, d, h in shapes:
-            for b in [1, 2, 4, 8] if deep and name != "HEAD" else [1, 8]:
-                for isa in impl(b):
-                    add("matrix", "mat", name, isa, b, d, h, a, aa)
-        for b in [1, 8]:
+        for b in (1, 8):
+            for isa in dot + (mm if b == 8 else []):
+                for tag, d, h in (("UP", 3072, 256), ("DOWN", 10752, 128)):
+                    add("matrix", "mat", tag, isa, b, d, h, [u], aa)
             for isa in dot:
-                for ctx in [64] if smoke else [512, 2048, 8192] if not deep else [512, 2048, 8192, 32768]:
-                    add("attention", "kq", "KQ", isa, b, ctx, 0, a, aa)
+                add("attention", "kq", "KQ", isa, b, 128, 0, [u], aa)
                 add("norm", "rms", "RMS", isa, b, 3072, 0, [u], aa)
-        # Warm in-cache control on a single core, separate from full layer shapes.
-        for b in [1, 8] if not deep else [1, 2, 4, 8]:
-            for isa in impl(b):
-                add("hot", "mat", "L1", isa, b, 256, 64, [u], aa)
     if phase == "scaling":
-        d, h = (256, 256) if smoke else (3072, 10752)
         for b in (1, 8):
             isa = env["chosen"][str(b)]
-            grid = sorted({t for t in [1, 2, 4, 8, 12, 16, 24, 32, n] if t <= n})
-            if smoke:
-                grid = sorted({1, n})
-            for t in grid:
-                add("scaling", "mat", "A", isa, b, d, h, a[:t], aa)
-                if dual:
-                    add("scaling", "mat", "B", isa, b, d, h, z[:t], bb)
-                    add("scaling", "mat", "AB", isa, b, d, h, a[:t] + z[:t], ab, 1)
-            for label, cs, homes, mode in layouts():
-                if label not in ("A", "B", "double", "equal"):
-                    add("scaling", "mat", label, isa, b, d, h, cs, homes, mode)
-            for label, cs, homes, mode in layouts():
-                if label in ("B@A", "stripe"):
-                    continue
-                add("ffn", "ffn", label, isa, b, d, h, cs, homes, mode)
-            if n >= 2:
-                add("ffn", "ffn", "serial-AA", isa, b, d, h, a, aa, 3)
-                add("ffn", "ffn", "pipe-AA", isa, b, d, h, a, aa, 4)
-            if dual:
-                for label, cs in [("equal", mix), ("double", both)]:
-                    if not cs:
-                        continue
-                    for mode in [3, 4]:
-                        tag = ("serial-" if mode == 3 else "pipe-") + label
-                        add("ffn", "ffn", tag, isa, b, d, h, cs, ab, mode)
-            if deep and dual:
-                for tag, width, height in [
-                    ("KV", 3072, 1024),
-                    ("Q", 3072, 6144),
-                    ("O", 6144, 3072),
-                    ("DOWN", 10752, 3072),
-                    ("HEAD", 3072, 166144),
-                ]:
-                    for label, cs, homes, mode in layouts():
-                        if label not in ("A", "B", "equal", "double"):
-                            continue
-                        add("split-" + tag, "mat", label, isa, b, width, height, cs, homes, mode)
+            add("ffn", "ffn", "solo", isa, b, 3072, 256, [u], aa)
+            for tag, cs, home, mode in teams:
+                for prefix, m in (("split-", mode), ("serial-", 3), ("pipe-", 4)):
+                    add("ffn", "ffn", prefix + tag, isa, b, 3072, 256, cs, home, m)
     return q
 
 
@@ -334,36 +196,10 @@ def audit(rows):
                 r.update(valid=False, error="HASH mismatch across implementations or layouts")
 
 
-def rows_merged(rows):
-    groups = {}
-    for r in rows:
-        if not r.get("valid"):
-            continue
-        key = tuple(r[k] for k in ("kind", "label", "isa", "b", "d", "h", "threads"))
-        groups.setdefault(key, []).append(r)
-    out = []
-    for group in groups.values():
-        r = group[0].copy()
-        times = [x for t in group for x in t["samples_ns"]]
-        med = statistics.median(times)
-        r.update(
-            ns=med,
-            mad_pct=100 * statistics.median(abs(x - med) for x in times) / med,
-            p95_ns=sorted(times)[math.ceil(0.95 * len(times)) - 1],
-            runs=len(group),
-            gbps=r["bytes"] / med,
-            drift=max(g["ns"] for g in group) / min(g["ns"] for g in group) - 1,
-        )
-        pages = [v for g in group for v in (g["page_start"], g["page_end"])]
-        r["residency"] = None if None in pages else min(pages)
-        out.append(r)
-    return out
-
-
 def choose(env, rows):
     env["chosen"] = {}
     for b in [1, 8]:
-        pool = [r for r in rows_merged(rows) if r["kind"] == "matrix" and r["label"] == "UP" and r["b"] == b]
+        pool = [r for r in rows if r["kind"] == "matrix" and r["label"] == "UP" and r["b"] == b]
         if not pool:
             return False
         env["chosen"][str(b)] = min(pool, key=lambda x: x["ns"])["isa"]
@@ -372,208 +208,249 @@ def choose(env, rows):
 
 def dump(dest, env, rows):
     save(dest / "system.json", env)
-    fields = "phase turn kind source op label isa b d h threads cpus homes mode valid error ns mad_pct p95_ns bytes gbps rss_kib loops hash page_start page_end samples_ns".split()
+    fields = "phase kind op label isa b d h threads cpus homes mode valid error ns mad_pct p95_ns bytes gbps rss_kib mapped cpu_us loops hash page_start page_end samples_ns".split()
     with (dest / "raw.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fields, extrasaction="ignore")
         w.writeheader()
         for r in rows:
             w.writerow(r)
-    render(dest, env, rows, rows_merged(rows))
+    render(dest, env, rows)
 
 
-def optional(env, args):
-    # External stock CPU runner. Keep no paths, hostnames, prompts or model names in the report.
-    env["stock"] = []
-    for label, cs in [("A", env["cpus"][0]), ("B", env["cpus"][-1]), ("AB", sum(env["cpus"], []))]:
-        if label != "A" and len(env["cpus"]) == 1:
-            continue
-        cmd = [
-            str(args.llama_bench.resolve()),
-            "-m",
-            str(args.model.resolve()),
-            "-ngl",
-            "0",
-            "-p",
-            "0",
-            "-n",
-            "64",
-            "-t",
-            str(len(cs)),
-            "-r",
-            "3",
-            "-o",
-            "json",
-        ]
-        print("Optional CPU llama-bench", label, flush=True)
-        try:
-            data = subprocess.run(
-                cmd, preexec_fn=lambda: os.sched_setaffinity(0, cs), timeout=900, capture_output=True
-            )
-            rec = json.loads(data.stdout)[0]
-            if data.returncode or int(rec["n_gen"]) != 64 or int(rec["n_gpu_layers"]) != 0:
-                raise ValueError()
-            env["stock"].append(dict(label=label, t=len(cs), tg64=round(float(rec["avg_ts"]), 3)))
-        except Exception as exc:
-            env["stock"].append(dict(label=label, error=type(exc).__name__))
+def child_limits():
+    # Set in the single-threaded parent immediately after fork. The exec starts fresh.
+    cur, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = min(x for x in (32 * MIB, cur, hard) if x != resource.RLIM_INFINITY)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("preset", choices=["smoke", "quick", "deep"], default="quick", nargs="?")
-    parser.add_argument("--nodes", help="one or two node IDs, e.g. 0,1")
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=16,
-        choices=range(1, 65),
-        metavar="1..64",
-        help="per node, odd values above one round down",
+def run(args, timeout):
+    r = subprocess.run(
+        [str(PROBE)] + list(map(str, args)),
+        capture_output=True,
+        text=True,
+        preexec_fn=child_limits,
+        timeout=timeout,
     )
-    parser.add_argument("--out", type=Path, default=Path(os.getenv("NB_OUT", "/storage/tmp")))
-    parser.add_argument("--llama-bench", type=Path)
-    parser.add_argument("--model", type=Path)
-    parser.add_argument(
-        "--g256", type=Path, help="local Nanbeige G256 GGUF, optional, for real weight probes"
+    if r.returncode:
+        code = "rc=" + str(r.returncode)
+        if r.returncode < 0:
+            code += " " + signal.Signals(-r.returncode).name
+        raise RuntimeError(code + " " + r.stderr.strip()[-110:])
+    return json.loads(r.stdout)
+
+
+def cpu_time():
+    return sum(
+        r.ru_utime + r.ru_stime
+        for r in (resource.getrusage(resource.RUSAGE_CHILDREN), resource.getrusage(resource.RUSAGE_SELF))
     )
-    args = parser.parse_args()
-    if bool(args.llama_bench) != bool(args.model):
-        parser.error("--llama-bench and --model must be given together")
-    if args.model and (not args.model.is_file() or not args.llama_bench.is_file()):
-        parser.error("model or llama-bench file missing")
-    if args.g256 and args.preset == "smoke":
-        parser.error("--g256 requires quick or deep")
-    tensor_offsets = weights.offsets(args.g256) if args.g256 else {}
-    os.umask(0o077)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = args.out.resolve() / ("nb-n2-" + stamp + "-" + str(os.getpid()))
-    try:
-        dest.mkdir(parents=True)
-    except OSError:
-        parser.error("Output directory unavailable. Set --out to a writable directory.")
-    env = envdata()
-    print("Output:", dest, flush=True)
-    topology(env, args)
-    samples, usec, turns = {"quick": (5, 18000, 1), "deep": (7, 36000, 2), "smoke": (3, 1000, 1)}[args.preset]
-    if args.preset != "smoke" and env["avail_mib"] is not None and env["avail_mib"] < 640:
-        raise SystemExit("Less than 640 MiB currently available. Use smoke or rerun when memory is free.")
-    env.update(
-        g256=bool(tensor_offsets),
-        version=VERSION,
-        preset=args.preset,
-        samples=samples,
-        budget_us=usec,
-        turns=turns,
-        read_mib=512 if args.preset == "deep" and (env["avail_mib"] or 0) > 1536 else 256,
-        probe_sha256=hashlib.sha256(PROBE.read_bytes()).hexdigest(),
-        before=monitor(),
-    )
-    env.update(run(["info"]))
-    passed = []
-    env.update(checks={}, passed=passed)
-    print(
-        "Nodes:",
-        env["selected"],
-        "threads/node:",
-        env["threads"],
-        "SVE VL:",
-        env["vl"],
-        "ISA:",
-        env["isa"],
-        flush=True,
-    )
-    for name in env["isa"]:
-        try:
-            c = run(["check", name], 20)
-            env["checks"][name] = c
-            if c["ok"] and name != "ref":
-                passed.append(name)
-        except Exception as exc:
-            env["checks"][name] = dict(error=str(exc)[:180])
-    if not set(passed).intersection({"neon", "s128", "sve2"}):
-        if args.preset == "smoke" and env["checks"]["ref"].get("ok"):
-            passed[:] = ["ref"]
-        else:
-            save(dest / "system.json", env)
-            raise SystemExit("No verified ARM dot kernel available. See system.json")
-    if not env["checks"]["ref"].get("ok"):
-        raise SystemExit("Scalar reference failed")
-    rows = []
+
+
+def execute(args, env, dest, paths):
     start = time.monotonic()
-    env["finished"] = False
-    env["plan"] = {}
-    save(dest / "system.json", env)
+    initial_cpu = cpu_time()
+    rows = []
+    marker = dest / "current.json"
+    current = {}
+    prior = env["before"]
     interrupted = False
+    save(dest / "system.json", env)
+
+    def guard():
+        nonlocal prior
+        cur = snapshot(paths)
+        why = stop_reason(cur, prior)
+        prior = cur
+        if why:
+            raise RuntimeError(why)
+        if cur["cpu_quota"] is not None and cur["cpu_quota"] < env["threads"]:
+            raise RuntimeError("CPU quota reduced")
+        if cpu_time() - initial_cpu >= CPU_SECONDS:
+            raise RuntimeError("suite CPU budget reached")
+        if time.monotonic() - start >= WALL_SECONDS:
+            raise RuntimeError("suite time budget reached")
+
+    def launch(cmd, details):
+        nonlocal current
+        current = dict(details, state="pending")
+        guard()
+        current["state"] = "running"
+        save(marker, current)
+        remaining = WALL_SECONDS - (time.monotonic() - start)
+        if remaining <= 0:
+            raise RuntimeError("suite time budget reached")
+        then = cpu_time()
+        data = run(cmd, min(remaining, 2.0))
+        delay = max(PAUSE, 4 * (cpu_time() - then))
+        current["state"] = "returned"
+        return data, delay
+
+    def pause(delay):
+        current["state"] = "saved"
+        save(marker, current)
+        time.sleep(min(delay, max(0, WALL_SECONDS - (time.monotonic() - start))))
+
     try:
-        for phase in ["fabric", "operators", "scaling"]:
-            if phase == "scaling" and not choose(env, rows):
-                print("No valid UP kernel. Skipping dependent scaling tests.")
+        info, delay = launch(["info"], dict(phase="setup", op="info"))
+        env.update(info)
+        pause(delay)
+        for isa in env["isa"]:
+            c, delay = launch(["check", isa], dict(phase="setup", op="check", isa=isa))
+            env["checks"][isa] = c
+            if not c["ok"]:
+                raise RuntimeError("failed self-test " + isa)
+            if isa != "ref":
+                env["passed"].append(isa)
+            pause(delay)
+            if args.preset == "smoke" and isa in ("neon", "s128", "sve2"):
                 break
+        if not env["checks"].get("ref", {}).get("ok"):
+            raise RuntimeError("no reference check")
+        if not set(env["passed"]).intersection({"neon", "sve2", "s128"}):
+            if args.preset != "smoke":
+                raise RuntimeError("no ARM dot product kernel")
+            env["passed"] = ["ref"]
+        save(dest / "system.json", env)
+        for phase in ("fabric", "operators", "scaling"):
+            if phase == "scaling" and args.preset != "smoke" and not choose(env, rows):
+                raise RuntimeError("no valid UP measurement")
             todo = plan(env, phase)
             random.Random(4311).shuffle(todo)
-            env["plan"][phase] = len(todo) * turns
-            for i in range(turns):
-                for index, job in enumerate(todo if i == 0 else reversed(todo)):
-                    if index % 8 == 0:
-                        print(
-                            "[%s %d/%d] %d/%d  %ds"
-                            % (phase, i + 1, turns, index + 1, len(todo), time.monotonic() - start),
-                            flush=True,
-                        )
-                    r = dict(job, phase=phase, turn=i + 1)
-                    cmd = [
-                        r["op"],
-                        r["isa"],
-                        r["b"],
-                        r["d"],
-                        r["h"],
-                        cpu_list(r["cpus"]),
-                        *r["homes"],
-                        r["mode"],
-                        samples,
-                        usec,
-                    ]
-                    offsets = weights.selected(r, tensor_offsets)
-                    r["source"] = "G256" if offsets else "synthetic"
-                    if offsets:
-                        cmd.extend([str(args.g256.resolve())] + offsets)
-                    try:
-                        r.update(run(cmd, 180))
-                        evaluate(env, r)
-                    except Exception as exc:
-                        error = (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)[:180]
-                        r.update(error=error, valid=False)
-                        print("Case failed:", job["label"], error, flush=True)
-                    rows.append(r)
-                    with (dest / "cases.jsonl").open("a", encoding="utf8") as f:
-                        f.write(json.dumps(r) + "\n")
-            audit(rows)
-            env.update(elapsed=round(time.monotonic() - start, 2), after=monitor())
-            dump(dest, env, rows)
-        if args.model:
-            optional(env, args)
-        env["finished"] = len(env["plan"]) == 3
+            env["plan"][phase] = len(todo)
+            if todo:
+                print(phase, len(todo), "small cases", flush=True)
+            for job in todo:
+                r = dict(job, phase=phase)
+                cmd = [
+                    r["op"],
+                    r["isa"],
+                    r["b"],
+                    r["d"],
+                    r["h"],
+                    cpu_list(r["cpus"]),
+                    *r["homes"],
+                    r["mode"],
+                    env["samples"],
+                    env["budget_us"],
+                ]
+                result, delay = launch(cmd, r)
+                r.update(result)
+                evaluate(env, r)
+                rows.append(r)
+                audit(rows)
+                with (dest / "cases.jsonl").open("a", encoding="utf8") as f:
+                    f.write(json.dumps(r) + "\n")
+                if not r["valid"]:
+                    raise RuntimeError(r["error"])
+                pause(delay)
+            save(dest / "system.json", env)
+        guard()
+        env["finished"] = True
     except KeyboardInterrupt:
+        env["reason"] = "interrupted"
         interrupted = True
+    except subprocess.TimeoutExpired:
+        env["reason"] = "probe timeout"
+    except Exception as exc:
+        env["reason"] = (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)[:160]
     finally:
-        audit(rows)
-        env.update(elapsed=round(time.monotonic() - start, 2), after=monitor())
+        elapsed = time.monotonic() - start
+        env.update(
+            elapsed=round(elapsed, 3),
+            cpu_s=round(cpu_time() - initial_cpu, 4),
+            after=snapshot(paths),
+            count=len(rows),
+        )
+        if not env["finished"]:
+            env["last"] = dict(current)
+            print("STOP", env.get("reason", "unexpected exit"), flush=True)
+        save(
+            marker,
+            dict(
+                current,
+                step=current.get("state"),
+                state="finished" if env["finished"] else "stopped",
+                reason=env.get("reason", ""),
+            ),
+        )
         dump(dest, env, rows)
-        archive = dest.with_suffix(".tar.gz")
-        with tarfile.open(archive, "w:gz") as f:
-            for p in sorted(dest.iterdir()):
-                if p.is_file() and not p.is_symlink():
-                    f.add(p, arcname=dest.name + "/" + p.name)
-        print((dest / "01.txt").read_text(encoding="utf8"))
-        print("HTML:", dest / "report.html", "\nArchive:", archive)
-        print("Screens:  cat '" + str(dest) + "'/0?.txt")
-    if interrupted:
-        return 130
-    return int(
-        not env["finished"]
-        or any(not x.get("valid") for x in rows)
-        or any("error" in x for x in env["checks"].values())
+        print((dest / "01.txt").read_text(encoding="utf8"), flush=True)
+        if env["finished"]:
+            archive = dest.with_suffix(".tar.gz")
+            with tarfile.open(archive, "x:gz", compresslevel=1) as f:
+                for p in sorted(dest.iterdir()):
+                    if p.is_file() and not p.is_symlink():
+                        f.add(p, arcname=dest.name + "/" + p.name)
+            print("Archive", archive)
+    return 130 if interrupted else int(not env["finished"])
+
+
+def interrupted(sig, frame):
+    raise KeyboardInterrupt
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "preset", choices=["inspect", "smoke", "lite", "quick", "deep"], default="inspect", nargs="?"
     )
+    parser.add_argument("--nodes", help="one or two node IDs")
+    parser.add_argument("--threads", type=int, default=1, help="1 (default) or 2 total for lite")
+    parser.add_argument("--out", type=Path, default=Path(os.getenv("NB_OUT", "/storage/tmp")))
+    args = parser.parse_args(argv)
+    if args.preset in ("inspect", "quick", "deep"):
+        if args.preset != "inspect":
+            print("Legacy load tests disabled. Inspect only.")
+        display(args.out)
+        return 0
+    if args.threads not in (1, 2) or (args.preset == "smoke" and args.threads != 1):
+        parser.error("Only one worker for smoke. Lite accepts 1 or 2 total.")
+    if not PROBE.is_file() or not os.access(PROBE, os.X_OK):
+        parser.error("Executable probe missing. Use the new Linux AArch64 archive.")
+    paths = levels()
+    before = snapshot(paths)
+    why = stop_reason(before)
+    if why:
+        print("STOP before first probe:", why)
+        return 1
+    if before["cpu_quota"] is not None and before["cpu_quota"] < 2:
+        args.threads = 1
+    env = dict(
+        arch=platform.machine(),
+        kernel=platform.release().split("-")[0],
+        nodes=discover(),
+        before=before,
+        version=VERSION,
+        preset=args.preset,
+        samples=3,
+        budget_us=500,
+        finished=False,
+        plan={},
+        passed=[],
+        checks={},
+        probe_sha256=hashlib.sha256(PROBE.read_bytes()).hexdigest(),
+    )
+    topology(env, args)
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.nice(10)
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    # Lock the runner file to prevent duplicate runs from this installation, even with different --out.
+    with open(__file__, "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            parser.error("Cannot lock this installation. No probe started.")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = args.out.resolve() / ("nb-n2-" + stamp + "-" + str(os.getpid()))
+        try:
+            dest.mkdir(parents=True)
+        except OSError:
+            parser.error("Output directory unavailable. Set --out to a writable directory.")
+        print("Output", dest, "max workers", env["threads"], flush=True)
+        return execute(args, env, dest, paths)
 
 
 if __name__ == "__main__":
