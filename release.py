@@ -9,7 +9,8 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 dest = root / "dist"
 dest.mkdir(exist_ok=True)
-name = "nanbeige-numa-v1.1.0-linux-aarch64"
+# Keep the pinned 1.1.0 archive intact when building the local development tree.
+name = "nanbeige-numa-dev-linux-aarch64"
 files = [
     "README.md",
     "run.sh",

@@ -1,4 +1,42 @@
-# Nanbeige ARM 双 NUMA 诊断 v1.1.0
+# Nanbeige ARM 双 NUMA 工具 v1.2.0
+
+**如果 SSH 断开或主机曾经无响应，先暂停测试。** 在主机恢复稳定后，只下载 [n.py](https://github.com/huanghaozi/nanbeige-numa-bench/releases/download/v1.2.0/n.py) 放到当前目录。使用 Linux 和 Python 3.8+，服务器可以离线。运行
+
+~~~sh
+python n.py
+~~~
+
+把 **READ ONLY** 开头的那一屏截图留存即可。可以放在旧版目录里，不会调用旧的 run.sh 或 probe。不要在 v1.0.0 目录执行 run.sh。若系统只有 python3，把命令中的 python 换成 python3。
+
+## 只读命令
+
+| 命令 | 作用 |
+|---|---|
+| `python n.py` | 一屏排查。默认不启动子进程，不联网，不写测试文件 |
+| `python n.py j` | 可选，检查当前启动以来可见的内核日志末尾。没有权限时直接跳过，无需 sudo |
+| `python n.py r` | 最近一次结果的总览，r2 到 r5 显示相应页 |
+
+默认检查 CPU、I/O、内存、控制组、网卡错误与丢包，间隔 0.4 秒读取两次计数。自动识别官方 v1.0.0 和 v1.1.0 清单并检查已列文件，不调用其中的程序。在 NB_OUT、/storage/tmp、脚本目录及其上级、工作目录、/tmp 和用户 nb-results 目录查找记录。每个位置最多看 1024 个目录项，不递归，只读当前用户的结果。普通日志只检查 kern.log、syslog 或 messages 中首个可读非空文件的末尾 64 KiB。
+
+若看到 Log tails unavailable，可按上箭头，在上一条命令后补一个空格和 j。该选项调用本地 journalctl，最多请求最近 160 条本次启动的内核记录，最多读取 128 KiB，超时目标 2 秒，子进程限制 1 CPU 秒。只显示匹配的告警类别、计数和时间，方括号里的时间是开机后的秒数。内存、CPU 或 I/O 压力高时会跳过。未读到日志、未匹配关键词和当前低负载都不能排除过去的故障。
+
+## 可选的短命令测试
+
+**仅在故障已排查且适合恢复测试后使用。** 把 [t.tgz](https://github.com/huanghaozi/nanbeige-numa-bench/releases/download/v1.2.0/t.tgz) 与 n.py 放在同一可写、可执行的目录，无需手动解压。它与官方 v1.1.0 低负载离线包逐字节相同，已有原文件也可以直接使用。脚本先核对固定 SHA-256，再把 4 个运行文件展开到独立临时目录。只运行校验过的版本。正常退出后清理临时目录，报告默认保存在 /storage/tmp。
+
+| 命令 | 作用 |
+|---|---|
+| `python n.py s` | 单线程兼容性检查，两个小矩阵用例 |
+| `python n.py 1` | 单工作线程轻测 |
+| `python n.py 2` | 最多两个工作线程，比较同节点、跨节点以及流水线 |
+
+仅接受上表明确的测试选项，资源门槛和报告说明见下文。短命令额外检查启动前的 I/O 压力。报告里的 1.1.0 是测试引擎版本。引擎的 8 MiB 上限适用于测试缓冲区，解释器、程序等另占内存。若出现 STOP 或再次失联，请勿重复运行。
+
+开发机复核时，将原始 v1.1.0 Linux AArch64 tar.gz 放进 dist，运行 `python3 -B make_short.py` 生成 n.py、t.tgz 和 SHA256SUMS。`python3 -B tests/short.py` 检查打包后的短命令，另加 `--qemu` 可验证模拟单线程自检。`release.py` 本地开发包使用 dev 文件名，避免覆盖固定版本。
+
+---
+
+## 原始 v1.1.0 测试引擎说明
 
 **排查异常时请停用 v1.0.0 的压测。** 在服务器稳定后先运行只读检查，保留已有结果。若仍有异常负载或重启，暂缓所有性能测试。工具不联网，不需要 root、pip、模型或 numactl。适用于 Linux 和 Python 3.8 及以上版本。
 
